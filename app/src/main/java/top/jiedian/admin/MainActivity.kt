@@ -197,29 +197,60 @@ class MainActivity : Activity() {
         statusCard.addView(refreshBtn)
         root.addView(statusCard)
 
-        // Actions card
+        // Tier card: unlock duration tiers, counted from now.
+        val tierCard = card()
+        tierCard.addView(text("时效档位", 16f, "#FFFFFF", true))
+        val tierHint = text(
+            "点档位即从现在起算到期时间（覆盖当前到期时间）。" +
+                "5分钟/1小时/1天按精确时长，1个月/1个季度/1年/5年按日历加。" +
+                "永久 = 解开时效、不限时。点后会先确认到期时刻，防误触。",
+            12f, "#7A8CA3"
+        )
+        tierHint.setPadding(0, dp(4), 0, dp(10))
+        tierCard.addView(tierHint)
+        tierCard.addView(tierRow(
+            "5分钟体验卡" to "#D97706", "1小时" to "#2E7CF6"
+        ) { label ->
+            when (label) {
+                "5分钟体验卡" -> applyTier(label) { it.add(Calendar.MINUTE, 5) }
+                else -> applyTier(label) { it.add(Calendar.HOUR_OF_DAY, 1) }
+            }
+        })
+        tierCard.addView(tierRow(
+            "1天" to "#2E7CF6", "1个月" to "#2E7CF6"
+        ) { label ->
+            when (label) {
+                "1天" -> applyTier(label) { it.add(Calendar.DAY_OF_MONTH, 1) }
+                else -> applyTier(label) { it.add(Calendar.MONTH, 1) }
+            }
+        })
+        tierCard.addView(tierRow(
+            "1个季度" to "#5B4BC4", "1年" to "#5B4BC4"
+        ) { label ->
+            when (label) {
+                "1个季度" -> applyTier(label) { it.add(Calendar.MONTH, 3) }
+                else -> applyTier(label) { it.add(Calendar.YEAR, 1) }
+            }
+        })
+        tierCard.addView(tierRow(
+            "5年" to "#5B4BC4", "永久" to "#0E7A4F"
+        ) { label ->
+            when (label) {
+                "5年" -> applyTier(label) { it.add(Calendar.YEAR, 5) }
+                else -> applyPermanent()
+            }
+        })
+        root.addView(tierCard)
+
+        // Other actions card
         val actCard = card()
-        actCard.addView(text("时效操作", 16f, "#FFFFFF", true))
-        val hint = text("解开时效后节点永久可用；立即失效后订阅和节点马上停用，面板还能进。", 12f, "#7A8CA3")
+        actCard.addView(text("其他操作", 16f, "#FFFFFF", true))
+        val hint = text("立即失效后订阅和节点马上停用，面板还能进；自定义可任选到期日期时间。", 12f, "#7A8CA3")
         hint.setPadding(0, dp(4), 0, dp(10))
         actCard.addView(hint)
-        actCard.addView(button("解开时效（永久不限时）", "#0E7A4F") {
-            confirm("解开时效", "确定解开时效？节点将永久可用，不再到期失效。") { postAction("unlock", null) }
-        })
         actCard.addView(button("立即失效", "#A61E1E") {
             confirm("立即失效", "确定立即失效？订阅拉取和节点连接会马上停用（面板仍可登录）。") { postAction("expire-now", null) }
         })
-        val renewHint = text("续期：未到期时从当前到期时间往后加；已到期或已解开时从现在起算。", 12f, "#7A8CA3")
-        renewHint.setPadding(0, dp(2), 0, dp(8))
-        actCard.addView(renewHint)
-        val row = LinearLayout(this)
-        row.orientation = LinearLayout.HORIZONTAL
-        row.addView(rowButton("续期 +7天", "#2E7CF6") { renewDays(7) })
-        row.addView(rowButton("续期 +30天", "#2E7CF6") { renewDays(30) })
-        val b90 = rowButton("续期 +90天", "#2E7CF6") { renewDays(90) }
-        (b90.layoutParams as LinearLayout.LayoutParams).rightMargin = 0
-        row.addView(b90)
-        actCard.addView(row)
         actCard.addView(button("自定义到期时间…", "#5B4BC4") { pickCustomExpiry() })
         root.addView(actCard)
 
@@ -365,15 +396,42 @@ class MainActivity : Activity() {
 
     // ---------- Actions ----------
 
-    private fun renewDays(days: Int) {
-        val now = System.currentTimeMillis()
-        val cur = expiryMs
-        val base = if (cur != null && cur > now) cur else now
-        val target = base + days * 86400_000L
+    /** Two tier buttons side by side; onPick receives the tapped label. */
+    private fun tierRow(
+        left: Pair<String, String>,
+        right: Pair<String, String>,
+        onPick: (String) -> Unit
+    ): LinearLayout {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.addView(rowButton(left.first, left.second) { onPick(left.first) })
+        val rb = rowButton(right.first, right.second) { onPick(right.first) }
+        (rb.layoutParams as LinearLayout.LayoutParams).rightMargin = 0
+        row.addView(rb)
+        return row
+    }
+
+    /**
+     * Apply a duration tier counted from now. The target expiry is computed
+     * at tap time and shown in the confirm dialog, so what the user confirms
+     * is exactly what gets set (guards the 5-minute trial against mis-taps).
+     */
+    private fun applyTier(label: String, add: (Calendar) -> Unit) {
+        val cal = Calendar.getInstance()
+        add(cal)
+        val target = cal.timeInMillis
         confirm(
-            "续期 +$days 天",
-            "新的到期时间：${fmtTime(target)}（北京时间）。确定？"
+            label,
+            "从现在起算，到期时间将设为 ${fmtTime(target)}（北京时间）。" +
+                "到时订阅和节点自动失效。确定？"
         ) { postAction("set", target) }
+    }
+
+    private fun applyPermanent() {
+        confirm(
+            "永久",
+            "解开时效，节点永久不限时可用，不再到期失效。确定？"
+        ) { postAction("unlock", null) }
     }
 
     private fun pickCustomExpiry() {
