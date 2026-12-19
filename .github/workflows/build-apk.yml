@@ -77,7 +77,8 @@ jobs:
           fi
           APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
           echo "apksigner: $APKSIGNER"
-          "$APKSIGNER" verify --verbose --print-certs jiedian-admin.apk | tee apksigner.txt
+          unzip -l jiedian-admin.apk | grep -E "META-INF/" || true
+          "$APKSIGNER" verify --verbose --print-certs --min-sdk-version 23 jiedian-admin.apk | tee apksigner.txt
           grep -q "Verified using v1 scheme.*: true" apksigner.txt
           grep -q "Verified using v2 scheme.*: true" apksigner.txt
           grep -q "Verified using v3 scheme.*: true" apksigner.txt
