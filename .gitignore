@@ -1,0 +1,4 @@
+signing/
+*.p12
+*.jks
+keystore-password.txt

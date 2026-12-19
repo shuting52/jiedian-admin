@@ -22,14 +22,19 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -46,6 +51,9 @@ class MainActivity : Activity() {
         const val PANEL_URL = "https://shuting-2ov.pages.dev/shuting"
         const val API_BASE = "https://shuting-2ov.pages.dev/shuting/expiry-api"
         const val DOMAIN = "shuting-2ov.pages.dev"
+        // In-app update manifest, always the newest release's version.json.
+        const val UPDATE_URL =
+            "https://github.com/shuting52/jiedian-admin/releases/latest/download/version.json"
     }
 
     private val prefs by lazy { getSharedPreferences("jiedian_admin", Context.MODE_PRIVATE) }
@@ -83,6 +91,21 @@ class MainActivity : Activity() {
             refreshStatus()
         }
         handler.post(tick)
+        // Auto-check for a newer release on launch (silent unless found).
+        checkUpdate(manual = false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Back from the "install unknown apps" settings screen: continue
+        // installing the already-downloaded update if permission granted.
+        val pending = pendingInstall
+        if (pending != null && pending.exists() &&
+            packageManager.canRequestPackageInstalls()
+        ) {
+            pendingInstall = null
+            launchInstaller(pending)
+        }
     }
 
     override fun onDestroy() {
@@ -297,6 +320,10 @@ class MainActivity : Activity() {
         (copyBtn.layoutParams as LinearLayout.LayoutParams).rightMargin = 0
         subRow.addView(copyBtn)
         setCard.addView(subRow)
+        val verInfo = text("当前版本 v${currentVersionName()}（启动时自动检查更新）", 12f, "#7A8CA3")
+        verInfo.setPadding(0, dp(4), 0, dp(8))
+        setCard.addView(verInfo)
+        setCard.addView(button("检查更新", "#0E7A4F") { checkUpdate(manual = true) })
         root.addView(setCard)
 
         // Log
@@ -550,6 +577,232 @@ class MainActivity : Activity() {
                 busy = false
                 done(result.first, result.second, result.third)
             }
+        }
+    }
+
+    // ---------- In-app update ----------
+
+    private var checkingUpdate = false
+    private var downloading = false
+    @Volatile private var downloadCancelled = false
+    private var pendingInstall: File? = null
+
+    private fun currentVersionCode(): Long =
+        packageManager.getPackageInfo(packageName, 0).longVersionCode
+
+    private fun currentVersionName(): String =
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+
+    /**
+     * Fetch version.json from the latest GitHub release. If its versionCode
+     * is newer than ours, offer the update. Auto-check stays silent on
+     * errors / no-update; manual check reports both.
+     */
+    private fun checkUpdate(manual: Boolean) {
+        if (checkingUpdate || downloading) return
+        checkingUpdate = true
+        if (manual) toast("正在检查更新…")
+        thread {
+            var json: JSONObject? = null
+            var err: String? = null
+            try {
+                val conn = URL(UPDATE_URL).openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 15000
+                conn.readTimeout = 15000
+                conn.setRequestProperty("Accept", "application/json")
+                val code = conn.responseCode
+                val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
+                    ?: ""
+                conn.disconnect()
+                if (code in 200..299) json = JSONObject(text)
+                else err = "更新服务器返回 $code"
+            } catch (e: Exception) {
+                err = "检查更新失败：${e.message ?: e.javaClass.simpleName}"
+            }
+            runOnUiThread {
+                checkingUpdate = false
+                val j = json
+                when {
+                    j == null -> {
+                        log(err ?: "检查更新失败")
+                        if (manual) toast(err ?: "检查更新失败")
+                    }
+                    j.optLong("versionCode") > currentVersionCode() -> showUpdateDialog(j)
+                    else -> {
+                        log("已是最新版本 v${currentVersionName()}")
+                        if (manual) toast("已是最新版本 v${currentVersionName()}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showUpdateDialog(j: JSONObject) {
+        val name = j.optString("versionName", "?")
+        val changelog = j.optString("changelog", "").trim()
+        val sizeMb = j.optLong("size") / 1024.0 / 1024.0
+        val msg = buildString {
+            append("当前 v${currentVersionName()} → 新版 v$name")
+            if (sizeMb > 0) append("（约 ${"%.1f".format(sizeMb)} MB）")
+            if (changelog.isNotEmpty()) append("\n\n更新内容：\n$changelog")
+            append("\n\n点「立即更新」在应用内下载，进度条满后直接安装替换，不跳浏览器。")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("发现新版本 v$name")
+            .setMessage(msg)
+            .setPositiveButton("立即更新") { _, _ -> downloadUpdate(j) }
+            .setNegativeButton("稍后", null)
+            .show()
+    }
+
+    /** Download the update APK in-app with a progress bar, verify, install. */
+    private fun downloadUpdate(j: JSONObject) {
+        val apkUrl = j.optString("apkUrl")
+        val expectSize = j.optLong("size")
+        val expectSha = j.optString("sha256").lowercase()
+        val name = j.optString("versionName", "new")
+        if (apkUrl.isEmpty()) {
+            toast("更新清单缺少下载地址")
+            return
+        }
+        downloading = true
+        downloadCancelled = false
+
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        bar.max = 100
+        bar.progress = 0
+        val pct = text("准备下载…", 14f, "#FFFFFF")
+        pct.setPadding(0, dp(10), 0, 0)
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(16), dp(20), dp(8))
+        box.addView(bar)
+        box.addView(pct)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("正在下载 v$name")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("取消") { _, _ -> downloadCancelled = true }
+            .create()
+        dialog.show()
+
+        thread {
+            var file: File? = null
+            var err: String? = null
+            try {
+                val dir = File(cacheDir, "updates").apply { mkdirs() }
+                val out = File(dir, "jiedian-admin-$name.apk")
+                val conn = URL(apkUrl).openConnection() as HttpURLConnection
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 20000
+                conn.readTimeout = 60000
+                val code = conn.responseCode
+                if (code !in 200..299) throw Exception("下载服务器返回 $code")
+                val total = if (expectSize > 0) expectSize else conn.contentLengthLong
+                var doneBytes = 0L
+                conn.inputStream.use { input ->
+                    FileOutputStream(out).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            if (downloadCancelled) throw Exception("已取消下载")
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            output.write(buf, 0, n)
+                            doneBytes += n
+                            val d = doneBytes
+                            runOnUiThread {
+                                if (total > 0) {
+                                    val p = (d * 100 / total).toInt()
+                                    bar.progress = p
+                                    pct.text = "$p% · ${"%.1f".format(d / 1048576.0)} / " +
+                                        "${"%.1f".format(total / 1048576.0)} MB"
+                                } else {
+                                    pct.text = "已下载 ${"%.1f".format(d / 1048576.0)} MB"
+                                }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+                if (expectSize > 0 && out.length() != expectSize)
+                    throw Exception("文件大小不对（${out.length()} ≠ $expectSize），已放弃安装")
+                if (expectSha.isNotEmpty()) {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    out.inputStream().use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            digest.update(buf, 0, n)
+                        }
+                    }
+                    val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (actual != expectSha)
+                        throw Exception("文件校验不通过（SHA-256 不一致），已放弃安装")
+                }
+                runOnUiThread {
+                    bar.progress = 100
+                    pct.text = "下载完成，正在安装…"
+                }
+                file = out
+            } catch (e: Exception) {
+                err = e.message ?: e.javaClass.simpleName
+            }
+            runOnUiThread {
+                downloading = false
+                dialog.dismiss()
+                val f = file
+                if (f != null) {
+                    log("新版 v$name 下载并校验通过，开始安装")
+                    installApk(f)
+                } else {
+                    log("更新下载失败：$err")
+                    if (!downloadCancelled) toast("更新失败：$err")
+                }
+            }
+        }
+    }
+
+    private fun installApk(file: File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstall = file
+            AlertDialog.Builder(this)
+                .setTitle("需要允许安装")
+                .setMessage(
+                    "新版已下载好。点「去开启」后，在系统设置里允许「节点管理」" +
+                        "安装未知应用，返回本应用会自动继续安装。"
+                )
+                .setPositiveButton("去开启") { _, _ ->
+                    startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                }
+                .setNegativeButton("取消") { _, _ -> pendingInstall = null }
+                .show()
+            return
+        }
+        launchInstaller(file)
+    }
+
+    private fun launchInstaller(file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(
+                this, "top.jiedian.admin.fileprovider", file
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            log("调起安装器失败：${e.message}")
+            toast("调起安装器失败：${e.message}")
         }
     }
 }
