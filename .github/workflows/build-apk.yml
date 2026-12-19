@@ -59,6 +59,7 @@ jobs:
             --ks-pass env:SIGNING_STORE_PASSWORD \
             --ks-key-alias "$SIGNING_KEY_ALIAS" \
             --key-pass env:SIGNING_KEY_PASSWORD \
+            --min-sdk-version 23 \
             --v1-signing-enabled true \
             --v2-signing-enabled true \
             --v3-signing-enabled true \
