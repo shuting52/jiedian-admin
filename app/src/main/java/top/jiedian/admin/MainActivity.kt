@@ -37,7 +37,7 @@ import kotlin.concurrent.thread
 
 /**
  * 节点管理: manage the CFNext node expiry (dynamic, KV-backed) via the
- * wrapper admin API at https://shuting-2ov.pages.dev/shuting/expiry-api/*.
+ * wrapper admin API under https://shuting-2ov.pages.dev/shuting/expiry-api/ .
  * Unlock = expiryMs 0 (never expires). Expire/set write KV through the API.
  */
 class MainActivity : Activity() {
