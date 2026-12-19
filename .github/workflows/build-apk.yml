@@ -45,6 +45,25 @@ jobs:
         run: gradle assembleRelease --stacktrace
       - name: Rename APK
         run: cp app/build/outputs/apk/release/app-release.apk jiedian-admin.apk
+      # AGP skips v1 (JAR) signing when minSdk >= 24 even if enabled, so
+      # re-sign with apksigner forcing v1+v2+v3 on, same certificate.
+      - name: Force v1+v2+v3 signing
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" sign \
+            --ks "$RUNNER_TEMP/release.p12" --ks-type PKCS12 \
+            --ks-pass env:SIGNING_STORE_PASSWORD \
+            --ks-key-alias "$SIGNING_KEY_ALIAS" \
+            --key-pass env:SIGNING_KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out jiedian-admin-signed.apk jiedian-admin.apk
+          mv jiedian-admin-signed.apk jiedian-admin.apk
       - name: Verify signature schemes v1/v2/v3
         run: |
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
