@@ -53,7 +53,11 @@ jobs:
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
-          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          # build-tools 37 apksigner no longer emits v1 (JAR) signatures; use 34.
+          if [ ! -x "$ANDROID_HOME/build-tools/34.0.0/apksigner" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" >/dev/null
+          fi
+          APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
           "$APKSIGNER" sign \
             --ks "$RUNNER_TEMP/release.p12" --ks-type PKCS12 \
             --ks-pass env:SIGNING_STORE_PASSWORD \
@@ -67,7 +71,11 @@ jobs:
           mv jiedian-admin-signed.apk jiedian-admin.apk
       - name: Verify signature schemes v1/v2/v3
         run: |
-          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          # build-tools 37 apksigner no longer emits v1 (JAR) signatures; use 34.
+          if [ ! -x "$ANDROID_HOME/build-tools/34.0.0/apksigner" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" >/dev/null
+          fi
+          APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
           echo "apksigner: $APKSIGNER"
           "$APKSIGNER" verify --verbose --print-certs jiedian-admin.apk | tee apksigner.txt
           grep -q "Verified using v1 scheme.*: true" apksigner.txt
