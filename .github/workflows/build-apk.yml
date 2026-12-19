@@ -11,9 +11,9 @@ permissions:
 # Release identity: bump these together with versionCode/versionName in
 # app/build.gradle.kts and release-notes.txt on every release.
 env:
-  RELEASE_TAG: v0.3.0
-  VERSION_CODE: "3"
-  VERSION_NAME: "0.3.0"
+  RELEASE_TAG: v0.4.0
+  VERSION_CODE: "4"
+  VERSION_NAME: "0.4.0"
 
 jobs:
   build:

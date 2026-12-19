@@ -15,7 +15,9 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -65,6 +67,13 @@ class MainActivity : Activity() {
     private lateinit var keyInput: EditText
     private lateinit var subInput: EditText
     private lateinit var logView: TextView
+    private lateinit var customInput: EditText
+    private lateinit var customPreview: TextView
+    private lateinit var announceTitleInput: EditText
+    private lateinit var announceBodyInput: EditText
+    // True once the user types in the announcement fields, so a status
+    // refresh does not overwrite what they are editing.
+    private var announceDirty = false
 
     // Last status from server; expiryMs null = unknown yet.
     private var expiryMs: Long? = null
@@ -275,7 +284,54 @@ class MainActivity : Activity() {
             confirm("立即失效", "确定立即失效？订阅拉取和节点连接会马上停用（面板仍可登录）。") { postAction("expire-now", null) }
         })
         actCard.addView(button("自定义到期时间…", "#5B4BC4") { pickCustomExpiry() })
+        val customHint = text(
+            "也可以直接输入时长（从现在起算）：0.1 = 1分钟，0.5 = 5分钟，" +
+                "纯数字按分钟（如 30 = 30分钟）；也支持 5分钟、2小时、7天、" +
+                "1个月、半年、一年、1季度等写法。输入后先看预览再确认。",
+            12f, "#7A8CA3"
+        )
+        customHint.setPadding(0, dp(6), 0, dp(8))
+        actCard.addView(customHint)
+        customInput = input("输入时长，如 0.5 / 30 / 2小时 / 一年")
+        actCard.addView(customInput)
+        customPreview = text("输入时长后这里显示预览", 13f, "#B9C7DB")
+        customPreview.setPadding(0, 0, 0, dp(8))
+        actCard.addView(customPreview)
+        customInput.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) = updateCustomPreview()
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+        actCard.addView(button("按输入设置到期", "#D97706") { applyCustomInput() })
         root.addView(actCard)
+
+        // Announcement card: custom title/body shown in the VPN app's node
+        // list after expiry (announcement subscription). Empty = defaults.
+        val annCard = card()
+        annCard.addView(text("公告设置", 16f, "#FFFFFF", true))
+        val annHint = text(
+            "自定义到期公告（广告）：到期后用户在 VPN 软件里更新订阅，" +
+                "节点列表会显示下面两行。留空则用默认文案「⚠️ 服务已到期，请续费」。" +
+                "标题最多 60 字，内容最多 120 字。",
+            12f, "#7A8CA3"
+        )
+        annHint.setPadding(0, dp(4), 0, dp(10))
+        annCard.addView(annHint)
+        announceTitleInput = input("公告标题，如：⚠️ 服务已到期，请联系续费")
+        annCard.addView(announceTitleInput)
+        announceBodyInput = input("公告内容，如：续费微信 xxx，续费后更新订阅")
+        announceBodyInput.minLines = 2
+        announceBodyInput.gravity = Gravity.TOP
+        annCard.addView(announceBodyInput)
+        val dirtyWatcher = object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { announceDirty = true }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        }
+        announceTitleInput.addTextChangedListener(dirtyWatcher)
+        announceBodyInput.addTextChangedListener(dirtyWatcher)
+        annCard.addView(button("保存公告", "#0E7A4F") { saveAnnounce() })
+        root.addView(annCard)
 
         // Settings card
         val setCard = card()
@@ -478,6 +534,195 @@ class MainActivity : Activity() {
         }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
     }
 
+    // ---------- Custom duration text input ----------
+    // Rules: with unit (5分钟/2小时/7天/1个月/半年/一年/1季度, Chinese
+    // numerals ok); bare decimal = value x 10 minutes (0.1=1分钟, 0.5=5分钟);
+    // bare integer = minutes (30=30分钟). Unparseable -> null, never guess.
+
+    private data class ParsedDuration(val targetMs: Long, val desc: String)
+
+    private fun chineseNumber(s: String): Double? {
+        if (s == "半") return 0.5
+        val digits = mapOf(
+            '零' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3, '四' to 4,
+            '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9
+        )
+        var result = 0
+        var section = 0
+        var lastUnit = 1
+        var seen = false
+        for (ch in s) {
+            when {
+                digits.containsKey(ch) -> { section = digits[ch]!!; seen = true }
+                ch == '十' -> {
+                    result += (if (section == 0) 1 else section) * 10
+                    section = 0; lastUnit = 10; seen = true
+                }
+                ch == '百' -> {
+                    result += (if (section == 0) 1 else section) * 100
+                    section = 0; lastUnit = 100; seen = true
+                }
+                else -> return null
+            }
+        }
+        if (!seen) return null
+        return (result + section).toDouble()
+    }
+
+    private fun parseNumberPart(s: String): Double? {
+        if (s.isEmpty()) return null
+        // "一个半" / "1个半" style: X个半 = X + 0.5
+        if (s.endsWith("个半")) {
+            val head = parseNumberPart(s.dropLast(2)) ?: return null
+            return head + 0.5
+        }
+        if (s.endsWith("半") && s.length > 1) {
+            val head = parseNumberPart(s.dropLast(1)) ?: return null
+            return head + 0.5
+        }
+        s.toDoubleOrNull()?.let { return it }
+        return chineseNumber(s)
+    }
+
+    private fun humanizeMs(diffMs: Long): String {
+        val totalMin = Math.round(diffMs / 60000.0)
+        if (totalMin < 60) return "$totalMin 分钟"
+        val totalHours = totalMin / 60.0
+        if (totalHours < 48) {
+            val h = totalMin / 60
+            val m = totalMin % 60
+            return if (m == 0L) "$h 小时" else "$h 小时 $m 分钟"
+        }
+        val days = totalMin / 1440.0
+        return if (days < 60) "${trimNum(days)} 天"
+        else if (days < 730) "约 ${trimNum(days / 30.44)} 个月"
+        else "约 ${trimNum(days / 365.25)} 年"
+    }
+
+    private fun trimNum(v: Double): String =
+        if (v == Math.floor(v)) v.toLong().toString()
+        else String.format(Locale.CHINA, "%.1f", v)
+
+    private fun parseDurationInput(raw: String): ParsedDuration? {
+        var s = raw.trim()
+            .replace(Regex("[\\s　]+"), "")
+            .map { ch ->
+                when (ch) {
+                    in '０'..'９' -> ('0' + (ch - '０'))
+                    '．' -> '.'
+                    else -> ch
+                }
+            }.joinToString("")
+        if (s.isEmpty()) return null
+        // Strip a leading 个 in forms like 个月 handled by unit match below;
+        // normalize "1个季度/1个月" by removing 个 before unit matching.
+        val unitRegex = Regex(
+            "^(.+?)(分钟|分|min|mins|minute|minutes|小时|时|h|hour|hours|" +
+                "天|日|d|day|days|个月|月|month|months|季度|季|年|year|years)$",
+            RegexOption.IGNORE_CASE
+        )
+        val now = System.currentTimeMillis()
+        val cal = Calendar.getInstance()
+        val m = unitRegex.matchEntire(s)
+        if (m != null) {
+            var numPart = m.groupValues[1]
+            if (numPart.endsWith("个")) numPart = numPart.dropLast(1)
+            val value = parseNumberPart(numPart) ?: return null
+            if (value <= 0) return null
+            val unit = m.groupValues[2].lowercase()
+            when (unit) {
+                "分钟", "分", "min", "mins", "minute", "minutes" ->
+                    cal.add(Calendar.SECOND, Math.round(value * 60).toInt())
+                "小时", "时", "h", "hour", "hours" ->
+                    cal.add(Calendar.SECOND, Math.round(value * 3600).toInt())
+                "天", "日", "d", "day", "days" ->
+                    cal.add(Calendar.SECOND, Math.round(value * 86400).toInt())
+                "个月", "月", "month", "months" ->
+                    if (value == Math.floor(value)) cal.add(Calendar.MONTH, value.toInt())
+                    else cal.add(Calendar.DAY_OF_MONTH, Math.round(value * 30).toInt())
+                "季度", "季" -> cal.add(Calendar.MONTH, Math.round(value * 3).toInt())
+                "年", "year", "years" ->
+                    if (value == Math.floor(value)) cal.add(Calendar.YEAR, value.toInt())
+                    else cal.add(Calendar.MONTH, Math.round(value * 12).toInt())
+                else -> return null
+            }
+        } else {
+            // No unit: bare decimal x10 minutes (0.1=1分钟, 0.5=5分钟),
+            // bare integer / Chinese number = minutes.
+            val value = parseNumberPart(s) ?: return null
+            if (value <= 0) return null
+            val minutes = if (s.contains(".")) value * 10 else value
+            cal.add(Calendar.SECOND, Math.round(minutes * 60).toInt())
+        }
+        val target = cal.timeInMillis
+        if (target <= now) return null
+        return ParsedDuration(target, humanizeMs(target - now))
+    }
+
+    private fun updateCustomPreview() {
+        if (!::customPreview.isInitialized) return
+        val raw = customInput.text.toString()
+        if (raw.isBlank()) {
+            customPreview.text = "输入时长后这里显示预览"
+            customPreview.setTextColor(Color.parseColor("#B9C7DB"))
+            return
+        }
+        val parsed = parseDurationInput(raw)
+        if (parsed == null) {
+            customPreview.text = "看不懂这个格式。试试：0.5、30、5分钟、2小时、7天、1个月、一年"
+            customPreview.setTextColor(Color.parseColor("#FF5A5A"))
+        } else {
+            customPreview.text =
+                "将设为 ${parsed.desc} 后到期（${fmtTime(parsed.targetMs)} 北京时间）"
+            customPreview.setTextColor(Color.parseColor("#2EE59D"))
+        }
+    }
+
+    private fun applyCustomInput() {
+        val raw = customInput.text.toString()
+        val parsed = parseDurationInput(raw)
+        if (parsed == null) {
+            toast("格式不对。试试：0.5、30、5分钟、2小时、7天、1个月、一年")
+            return
+        }
+        confirm(
+            "自定义到期",
+            "将设为 ${parsed.desc} 后到期（${fmtTime(parsed.targetMs)} 北京时间）。" +
+                "到时订阅和节点自动失效。确定？"
+        ) { postAction("set", parsed.targetMs) }
+    }
+
+    // ---------- Custom announcement ----------
+
+    private fun saveAnnounce() {
+        if (adminKey().isEmpty()) {
+            toast("先填管理密钥")
+            return
+        }
+        val title = announceTitleInput.text.toString().trim()
+        val body = announceBodyInput.text.toString().trim()
+        if (title.length > 60) {
+            toast("公告标题最多 60 字（现在 ${title.length} 字）")
+            return
+        }
+        if (body.length > 120) {
+            toast("公告内容最多 120 字（现在 ${body.length} 字）")
+            return
+        }
+        val payload = JSONObject().put("title", title).put("body", body).toString()
+        apiCall("POST", "announce", payload) { ok, json, err ->
+            if (ok && json != null) {
+                announceDirty = false
+                applyStatus(json)
+                log("公告已保存：到期后用户更新订阅即可看到")
+                toast("公告已保存，到期后更新订阅可见")
+            } else {
+                log("公告保存失败：$err")
+                toast("公告保存失败：$err")
+            }
+        }
+    }
+
     private fun refreshStatus() {
         if (adminKey().isEmpty()) {
             toast("先填管理密钥")
@@ -526,6 +771,15 @@ class MainActivity : Activity() {
     private fun applyStatus(json: JSONObject) {
         if (json.has("expiryMs")) expiryMs = json.optLong("expiryMs")
         json.optString("version").takeIf { it.isNotEmpty() }?.let { serverVersion = "v$it" }
+        // Echo saved announcement unless the user is mid-edit.
+        val ann = json.optJSONObject("announce")
+        if (ann != null && !announceDirty &&
+            ::announceTitleInput.isInitialized && ::announceBodyInput.isInitialized
+        ) {
+            announceTitleInput.setText(ann.optString("title"))
+            announceBodyInput.setText(ann.optString("body"))
+            announceDirty = false
+        }
         renderStatus()
     }
 
